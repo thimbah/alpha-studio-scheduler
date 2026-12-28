@@ -1,0 +1,322 @@
+name: Alpha Studio Worker Scheduler
+
+# Public repository — contains no Alpha Studio source code and no credentials.
+# Only non-interactive, trusted events are allowed.
+on:
+  schedule:
+    # Every five minutes (UTC), from the repository's default branch.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+# Minimum necessary token permissions.
+permissions:
+  contents: read
+
+# Prevent overlapping scheduler jobs. Never cancel an in-flight worker request.
+concurrency:
+  group: alpha-studio-worker-production
+  cancel-in-progress: false
+
+jobs:
+  schedule-worker-tick:
+    name: Schedule Alpha Studio worker tick
+    runs-on: ubuntu-latest
+    # ~2 min readiness window + one bounded worker call (< route maxDuration 300s).
+    timeout-minutes: 10
+
+    steps:
+      # ── Step 1 — validate configuration and derive the trusted endpoint ────
+      - name: Validate configuration
+        id: validate
+        env:
+          ALPHA_STUDIO_BASE_URL: ${{ vars.ALPHA_STUDIO_BASE_URL }}
+          ALPHA_STUDIO_ALLOWED_HOSTNAMES: ${{ vars.ALPHA_STUDIO_ALLOWED_HOSTNAMES }}
+          ALPHA_STUDIO_WORKER_SECRET: ${{ secrets.ALPHA_STUDIO_WORKER_SECRET }}
+        run: |
+          set -euo pipefail
+
+          base_url="${ALPHA_STUDIO_BASE_URL:-}"
+          allowed_hosts="${ALPHA_STUDIO_ALLOWED_HOSTNAMES:-}"
+          secret="${ALPHA_STUDIO_WORKER_SECRET:-}"
+
+          if [ -z "$base_url" ]; then
+            echo "::error::ALPHA_STUDIO_BASE_URL is not configured. Add it under Settings → Secrets and variables → Actions → Variables."
+            exit 1
+          fi
+
+          if [ -z "$secret" ]; then
+            echo "::error::ALPHA_STUDIO_WORKER_SECRET is not configured. Add it under Settings → Secrets and variables → Actions → Secrets."
+            exit 1
+          fi
+
+          # Strict URL validation. python3 is preinstalled on ubuntu-latest and is
+          # used only to parse the URL safely; no third-party Action is required.
+          cat > /tmp/alpha-validate-url.py <<'PY'
+          import os
+          import re
+          import sys
+          from urllib.parse import urlsplit
+
+          raw = os.environ.get("ALPHA_STUDIO_BASE_URL", "").strip()
+          allowed_raw = os.environ.get("ALPHA_STUDIO_ALLOWED_HOSTNAMES", "").strip()
+          allowed = [h.strip().lstrip(".").lower() for h in allowed_raw.split(",") if h.strip()]
+          if not allowed:
+              allowed = ["onrender.com"]
+
+          def fail(message):
+              sys.stderr.write("::error::" + message + "\n")
+              sys.exit(1)
+
+          if not raw:
+              fail("ALPHA_STUDIO_BASE_URL is empty")
+
+          raw = raw.rstrip("/")
+
+          if "\\" in raw or "@" in raw:
+              fail("URL must not contain credentials or backslashes")
+
+          try:
+              parts = urlsplit(raw)
+          except ValueError as exc:
+              fail("URL could not be parsed: " + str(exc))
+
+          if parts.scheme.lower() != "https":
+              fail("URL scheme must be https")
+
+          if parts.username is not None or parts.password is not None:
+              fail("URL must not contain credentials")
+
+          if parts.path not in ("", "/"):
+              fail("URL must not contain a path")
+
+          if parts.query:
+              fail("URL must not contain a query string")
+
+          if parts.fragment:
+              fail("URL must not contain a fragment")
+
+          host = (parts.hostname or "").lower().rstrip(".")
+          if not host:
+              fail("URL must contain a hostname")
+
+          # Strict hostname syntax: labels of letters/digits/hyphens only.
+          # This blocks odd characters (spaces, underscores, wildcards) that
+          # urlsplit would otherwise let through and that could spoof the
+          # suffix-based allowlist match.
+          if not re.fullmatch(
+              r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*",
+              host,
+          ) or len(host) > 253:
+              fail("URL hostname contains invalid characters or labels")
+
+          try:
+              port = parts.port
+          except ValueError:
+              fail("URL contains an invalid port")
+
+          if port is not None and port != 443:
+              fail("Only HTTPS port 443 is allowed")
+
+          if not any(host == item or host.endswith("." + item) for item in allowed):
+              fail("Hostname '" + host + "' is not in the trusted allowlist")
+
+          netloc = host if port in (None, 443) else host + ":" + str(port)
+          print("https://" + netloc)
+          PY
+
+          normalized_base_url="$(
+            ALPHA_STUDIO_BASE_URL="$base_url" \
+            ALPHA_STUDIO_ALLOWED_HOSTNAMES="$allowed_hosts" \
+            python3 /tmp/alpha-validate-url.py
+          )"
+
+          echo "base_url=$normalized_base_url" >> "$GITHUB_OUTPUT"
+          echo "::notice::Validated Alpha Studio base URL: $normalized_base_url"
+
+      # ── Step 2 — wake the Render service and verify readiness ─────────────
+      - name: Wake and verify Render readiness
+        id: health
+        env:
+          BASE_URL: ${{ steps.validate.outputs.base_url }}
+        run: |
+          set -euo pipefail
+
+          base_url="$BASE_URL"
+          max_attempts=12
+          retry_delay=10
+          readiness_deadline=$((SECONDS + 120))
+          health_status="unavailable"
+          health_last_http="none"
+          attempts_used=0
+
+          for attempt in $(seq 1 "$max_attempts"); do
+            if [ "$SECONDS" -ge "$readiness_deadline" ]; then
+              echo "::error::Readiness window of 120 seconds exceeded before the service became healthy."
+              break
+            fi
+
+            attempts_used="$attempt"
+            http_code=$(curl -sS -o /tmp/alpha-health.json -w '%{http_code}' \
+              --connect-timeout 10 --max-time 30 \
+              "$base_url/api/health" 2>/tmp/alpha-health.err || true)
+            health_last_http="${http_code:-none}"
+
+            if [ "$http_code" = "200" ] && \
+               jq -e '.ok == true and .data.status == "ok"' /tmp/alpha-health.json >/dev/null 2>&1; then
+              health_status="ok"
+              break
+            fi
+
+            echo "Health attempt $attempt/$max_attempts: HTTP $health_last_http; retrying in ${retry_delay}s."
+            sleep "$retry_delay"
+          done
+
+          echo "health_status=$health_status" >> "$GITHUB_OUTPUT"
+          echo "health_last_http=$health_last_http" >> "$GITHUB_OUTPUT"
+          echo "health_attempts=$attempts_used" >> "$GITHUB_OUTPUT"
+
+          if [ "$health_status" != "ok" ]; then
+            echo "::error::Alpha Studio did not become healthy within the readiness window. The worker request was NOT sent."
+            exit 1
+          fi
+
+          status_value=$(jq -r '.data.status // "unknown"' /tmp/alpha-health.json 2>/dev/null || true)
+          latency=$(jq -r '[.. | objects | to_entries[] | select(.key | test("latency"; "i")) | .value] | first // "not reported"' /tmp/alpha-health.json 2>/dev/null || true)
+          echo "::notice::Alpha Studio is healthy (HTTP 200, ok=true, data.status=$status_value, latency=$latency)."
+
+      # ── Step 3 — invoke the protected worker exactly once ─────────────────
+      - name: Invoke protected worker endpoint
+        id: worker
+        env:
+          BASE_URL: ${{ steps.validate.outputs.base_url }}
+          ALPHA_STUDIO_WORKER_SECRET: ${{ secrets.ALPHA_STUDIO_WORKER_SECRET }}
+        run: |
+          set -euo pipefail
+
+          base_url="$BASE_URL"
+          secret="$ALPHA_STUDIO_WORKER_SECRET"
+
+          if [ -z "$secret" ]; then
+            echo "::error::ALPHA_STUDIO_WORKER_SECRET is missing. Refusing to call the worker without authentication."
+            exit 1
+          fi
+
+          first_value() {
+            local file="$1"; shift
+            local path value
+            for path in "$@"; do
+              value=$(jq -r --arg p "$path" '
+                getpath($p | split("."))
+                | if type == "number" or type == "string" then . else empty end
+                | tostring' "$file" 2>/dev/null || true)
+              if [ -n "$value" ]; then
+                printf '%s' "$value"
+                return 0
+              fi
+            done
+            printf 'not reported'
+          }
+
+          started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          http_code=""
+          curl_exit=0
+          http_code=$(curl -sS -o /tmp/alpha-worker.json -w '%{http_code}' \
+            --connect-timeout 15 --max-time 240 \
+            -X POST \
+            -H "x-worker-secret: ${secret}" \
+            -H "Accept: application/json" \
+            "${base_url}/api/worker/tick?limit=5" 2>/tmp/alpha-worker.err) || curl_exit=$?
+          finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          echo "started_at=$started_at" >> "$GITHUB_OUTPUT"
+          echo "finished_at=$finished_at" >> "$GITHUB_OUTPUT"
+          echo "worker_http_status=${http_code:-000}" >> "$GITHUB_OUTPUT"
+          echo "curl_exit=$curl_exit" >> "$GITHUB_OUTPUT"
+
+          # A timed-out or failed POST may still have reached the worker. Never
+          # blindly repeat it; the next scheduled run recovers due work.
+          if [ "$curl_exit" -ne 0 ]; then
+            echo "::error::Worker POST outcome is uncertain (curl exit $curl_exit). The request may have reached the worker. It was NOT retried; the next scheduled run will recover due work."
+            exit 1
+          fi
+
+          if [ "$http_code" != "200" ]; then
+            error_message=$(jq -r 'if type == "object" then (.error // .message // .detail // empty) else empty end' /tmp/alpha-worker.json 2>/dev/null || true)
+            if [ -n "$error_message" ]; then
+              error_message=$(printf '%s' "$error_message" | cut -c1-300)
+              echo "::error::Worker returned HTTP $http_code: $error_message"
+            else
+              echo "::error::Worker returned HTTP $http_code."
+            fi
+            exit 1
+          fi
+
+          if ! jq -e '.ok == true' /tmp/alpha-worker.json >/dev/null 2>&1; then
+            echo "::error::Worker response did not report ok=true."
+            exit 1
+          fi
+
+          processed=$(first_value /tmp/alpha-worker.json data.processed data.processedCount data.count data.jobsProcessed data.tasksProcessed data.summary.processed)
+          campaigns=$(first_value /tmp/alpha-worker.json data.campaigns data.campaignCount data.summary.campaigns data.campaignsProcessed)
+          feeds=$(first_value /tmp/alpha-worker.json data.feeds data.feedCount data.summary.feeds data.feedsProcessed)
+          deletions=$(first_value /tmp/alpha-worker.json data.deletions data.deletionCount data.summary.deletions data.deletionsProcessed)
+          cleanup=$(first_value /tmp/alpha-worker.json data.cleanup data.cleanupCount data.summary.cleanup data.cleanupProcessed)
+          failures=$(first_value /tmp/alpha-worker.json data.failures data.failed data.taskFailures data.failureCount data.summary.failures)
+
+          echo "processed_tasks=$processed" >> "$GITHUB_OUTPUT"
+          echo "task_failures=$failures" >> "$GITHUB_OUTPUT"
+          echo "campaigns=$campaigns" >> "$GITHUB_OUTPUT"
+          echo "feeds=$feeds" >> "$GITHUB_OUTPUT"
+          echo "deletions=$deletions" >> "$GITHUB_OUTPUT"
+          echo "cleanup=$cleanup" >> "$GITHUB_OUTPUT"
+          echo "result=success" >> "$GITHUB_OUTPUT"
+
+          echo "::notice::Worker tick executed: processed=$processed, failures=$failures, campaigns=$campaigns, feeds=$feeds, deletions=$deletions, cleanup=$cleanup."
+
+          if [ "$failures" != "not reported" ] && [ "$failures" != "0" ]; then
+            echo "::warning::Worker reported $failures task-level failure(s). The tick executed, but some individual jobs were not published. They remain subject to the application's retry and failure policies."
+          fi
+
+      # ── Step 4 — sanitized execution summary ──────────────────────────────
+      - name: Execution summary
+        if: always()
+        env:
+          RUN_ID: ${{ github.run_id }}
+          HEALTH_STATUS: ${{ steps.health.outputs.health_status }}
+          HEALTH_LAST_HTTP: ${{ steps.health.outputs.health_last_http }}
+          HEALTH_ATTEMPTS: ${{ steps.health.outputs.health_attempts }}
+          WORKER_HTTP_STATUS: ${{ steps.worker.outputs.worker_http_status }}
+          STARTED_AT: ${{ steps.worker.outputs.started_at }}
+          FINISHED_AT: ${{ steps.worker.outputs.finished_at }}
+          PROCESSED_TASKS: ${{ steps.worker.outputs.processed_tasks }}
+          TASK_FAILURES: ${{ steps.worker.outputs.task_failures }}
+          CAMPAIGNS: ${{ steps.worker.outputs.campaigns }}
+          FEEDS: ${{ steps.worker.outputs.feeds }}
+          DELETIONS: ${{ steps.worker.outputs.deletions }}
+          CLEANUP: ${{ steps.worker.outputs.cleanup }}
+          RESULT: ${{ steps.worker.outputs.result }}
+        run: |
+          set -uo pipefail
+
+          duration_seconds="not available"
+          if [ -n "${STARTED_AT:-}" ] && [ -n "${FINISHED_AT:-}" ]; then
+            start_epoch=$(date -u -d "$STARTED_AT" +%s 2>/dev/null || true)
+            end_epoch=$(date -u -d "$FINISHED_AT" +%s 2>/dev/null || true)
+            if [ -n "$start_epoch" ] && [ -n "$end_epoch" ]; then
+              duration_seconds="$((end_epoch - start_epoch))s"
+            fi
+          fi
+
+          summary_line="run_id=${RUN_ID:-unknown} | utc=${FINISHED_AT:-n/a} | health=${HEALTH_STATUS:-not run} (http=${HEALTH_LAST_HTTP:-n/a}, attempts=${HEALTH_ATTEMPTS:-0}) | worker_http=${WORKER_HTTP_STATUS:-not run} | duration=${duration_seconds} | processed=${PROCESSED_TASKS:-n/a} | failures=${TASK_FAILURES:-n/a} | campaigns=${CAMPAIGNS:-n/a} | feeds=${FEEDS:-n/a} | deletions=${DELETIONS:-n/a} | cleanup=${CLEANUP:-n/a} | result=${RESULT:-not completed}"
+
+          echo "$summary_line"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "## Alpha Studio worker scheduler — run ${RUN_ID:-unknown}"
+              echo ""
+              echo '```text'
+              echo "$summary_line"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

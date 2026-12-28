@@ -1,0 +1,11 @@
+# Local environment / secrets
+.env
+.env.local
+
+# Logs and scratch files
+*.log
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
