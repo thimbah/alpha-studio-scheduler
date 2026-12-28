@@ -241,13 +241,8 @@ jobs:
           fi
 
           if [ "$http_code" != "200" ]; then
-            error_message=$(jq -r 'if type == "object" then (.error // .message // .detail // empty) else empty end' /tmp/alpha-worker.json 2>/dev/null || true)
-            if [ -n "$error_message" ]; then
-              error_message=$(printf '%s' "$error_message" | cut -c1-300)
-              echo "::error::Worker returned HTTP $http_code: $error_message"
-            else
-              echo "::error::Worker returned HTTP $http_code."
-            fi
+            # Never print server-provided text: this repository is public.
+            echo "::error::Worker request failed with HTTP $http_code (safe code: WORKER_HTTP_$http_code)."
             exit 1
           fi
 
@@ -256,25 +251,68 @@ jobs:
             exit 1
           fi
 
+          # Validate the actual response contract before trusting any count.
+          if ! jq -e '(.data.outcomes | type) == "array"' /tmp/alpha-worker.json >/dev/null 2>&1; then
+            echo "::error::Worker response has no data.outcomes array; task results cannot be verified."
+            exit 1
+          fi
+          if ! jq -e '[.data.campaigns, .data.feeds, .data.deletions] | all(. == null or type == "array")' /tmp/alpha-worker.json >/dev/null 2>&1; then
+            echo "::error::Worker response has an unexpected campaigns/feeds/deletions shape."
+            exit 1
+          fi
+
           processed=$(first_value /tmp/alpha-worker.json data.processed data.processedCount data.count data.jobsProcessed data.tasksProcessed data.summary.processed)
-          campaigns=$(first_value /tmp/alpha-worker.json data.campaigns data.campaignCount data.summary.campaigns data.campaignsProcessed)
-          feeds=$(first_value /tmp/alpha-worker.json data.feeds data.feedCount data.summary.feeds data.feedsProcessed)
-          deletions=$(first_value /tmp/alpha-worker.json data.deletions data.deletionCount data.summary.deletions data.deletionsProcessed)
-          cleanup=$(first_value /tmp/alpha-worker.json data.cleanup data.cleanupCount data.summary.cleanup data.cleanupProcessed)
-          failures=$(first_value /tmp/alpha-worker.json data.failures data.failed data.taskFailures data.failureCount data.summary.failures)
 
-          echo "processed_tasks=$processed" >> "$GITHUB_OUTPUT"
-          echo "task_failures=$failures" >> "$GITHUB_OUTPUT"
-          echo "campaigns=$campaigns" >> "$GITHUB_OUTPUT"
-          echo "feeds=$feeds" >> "$GITHUB_OUTPUT"
-          echo "deletions=$deletions" >> "$GITHUB_OUTPUT"
-          echo "cleanup=$cleanup" >> "$GITHUB_OUTPUT"
-          echo "result=success" >> "$GITHUB_OUTPUT"
+          # Publishing job outcomes: data.outcomes[].status
+          outcome_total=$(jq '.data.outcomes | length' /tmp/alpha-worker.json)
+          outcome_succeeded=$(jq '[.data.outcomes[] | select(.status == "succeeded")] | length' /tmp/alpha-worker.json)
+          outcome_failed=$(jq '[.data.outcomes[] | select(.status == "failed" or .status == "canceled")] | length' /tmp/alpha-worker.json)
+          outcome_manual=$(jq '[.data.outcomes[] | select(.status == "needs_manual")] | length' /tmp/alpha-worker.json)
+          outcome_other=$((outcome_total - outcome_succeeded - outcome_failed - outcome_manual))
 
-          echo "::notice::Worker tick executed: processed=$processed, failures=$failures, campaigns=$campaigns, feeds=$feeds, deletions=$deletions, cleanup=$cleanup."
+          # Campaigns, feeds and deletions are arrays (absent or null counts as zero).
+          campaigns_total=$(jq '(.data.campaigns // []) | length' /tmp/alpha-worker.json)
+          campaigns_published=$(jq '[(.data.campaigns // [])[] | select(.published == true)] | length' /tmp/alpha-worker.json)
+          campaigns_errors=$(jq '[(.data.campaigns // [])[] | select(.error != null and .error != "")] | length' /tmp/alpha-worker.json)
+          feeds_total=$(jq '(.data.feeds // []) | length' /tmp/alpha-worker.json)
+          feeds_published=$(jq '[(.data.feeds // [])[] | select(.published == true)] | length' /tmp/alpha-worker.json)
+          feeds_errors=$(jq '[(.data.feeds // [])[] | select(.error != null and .error != "")] | length' /tmp/alpha-worker.json)
+          deletions_total=$(jq '(.data.deletions // []) | length' /tmp/alpha-worker.json)
+          deletions_done=$(jq '[(.data.deletions // [])[] | select(.deleted == true)] | length' /tmp/alpha-worker.json)
+          deletions_pending=$((deletions_total - deletions_done))
+          cleanup=$(jq -r 'if .data.cleanup == null then "none" else "reported" end' /tmp/alpha-worker.json)
 
-          if [ "$failures" != "not reported" ] && [ "$failures" != "0" ]; then
-            echo "::warning::Worker reported $failures task-level failure(s). The tick executed, but some individual jobs were not published. They remain subject to the application's retry and failure policies."
+          if [ "$outcome_failed" -gt 0 ] || [ "$outcome_manual" -gt 0 ]; then
+            result="tasks_need_attention"
+          else
+            result="success"
+          fi
+
+          {
+            echo "processed_tasks=$processed"
+            echo "outcome_total=$outcome_total"
+            echo "outcome_succeeded=$outcome_succeeded"
+            echo "outcome_failed=$outcome_failed"
+            echo "outcome_needs_manual=$outcome_manual"
+            echo "outcome_other=$outcome_other"
+            echo "campaigns_total=$campaigns_total"
+            echo "campaigns_published=$campaigns_published"
+            echo "campaigns_errors=$campaigns_errors"
+            echo "feeds_total=$feeds_total"
+            echo "feeds_published=$feeds_published"
+            echo "feeds_errors=$feeds_errors"
+            echo "deletions_total=$deletions_total"
+            echo "deletions_done=$deletions_done"
+            echo "deletions_pending=$deletions_pending"
+            echo "cleanup=$cleanup"
+            echo "result=$result"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "::notice::Worker tick: processed=$processed, outcomes succeeded=$outcome_succeeded failed=$outcome_failed needs_manual=$outcome_manual other=$outcome_other."
+
+          if [ "$result" != "success" ]; then
+            echo "::error::Worker tick completed, but $outcome_failed task(s) failed and $outcome_manual need manual review. This scheduler does not retry the POST; the application's own retry policy applies."
+            exit 1
           fi
 
       # ── Step 4 — sanitized execution summary ──────────────────────────────
@@ -289,10 +327,19 @@ jobs:
           STARTED_AT: ${{ steps.worker.outputs.started_at }}
           FINISHED_AT: ${{ steps.worker.outputs.finished_at }}
           PROCESSED_TASKS: ${{ steps.worker.outputs.processed_tasks }}
-          TASK_FAILURES: ${{ steps.worker.outputs.task_failures }}
-          CAMPAIGNS: ${{ steps.worker.outputs.campaigns }}
-          FEEDS: ${{ steps.worker.outputs.feeds }}
-          DELETIONS: ${{ steps.worker.outputs.deletions }}
+          OUTCOME_TOTAL: ${{ steps.worker.outputs.outcome_total }}
+          OUTCOME_SUCCEEDED: ${{ steps.worker.outputs.outcome_succeeded }}
+          OUTCOME_FAILED: ${{ steps.worker.outputs.outcome_failed }}
+          OUTCOME_MANUAL: ${{ steps.worker.outputs.outcome_needs_manual }}
+          CAMPAIGNS_TOTAL: ${{ steps.worker.outputs.campaigns_total }}
+          CAMPAIGNS_PUBLISHED: ${{ steps.worker.outputs.campaigns_published }}
+          CAMPAIGNS_ERRORS: ${{ steps.worker.outputs.campaigns_errors }}
+          FEEDS_TOTAL: ${{ steps.worker.outputs.feeds_total }}
+          FEEDS_PUBLISHED: ${{ steps.worker.outputs.feeds_published }}
+          FEEDS_ERRORS: ${{ steps.worker.outputs.feeds_errors }}
+          DELETIONS_TOTAL: ${{ steps.worker.outputs.deletions_total }}
+          DELETIONS_DONE: ${{ steps.worker.outputs.deletions_done }}
+          DELETIONS_PENDING: ${{ steps.worker.outputs.deletions_pending }}
           CLEANUP: ${{ steps.worker.outputs.cleanup }}
           RESULT: ${{ steps.worker.outputs.result }}
         run: |
@@ -307,7 +354,7 @@ jobs:
             fi
           fi
 
-          summary_line="run_id=${RUN_ID:-unknown} | utc=${FINISHED_AT:-n/a} | health=${HEALTH_STATUS:-not run} (http=${HEALTH_LAST_HTTP:-n/a}, attempts=${HEALTH_ATTEMPTS:-0}) | worker_http=${WORKER_HTTP_STATUS:-not run} | duration=${duration_seconds} | processed=${PROCESSED_TASKS:-n/a} | failures=${TASK_FAILURES:-n/a} | campaigns=${CAMPAIGNS:-n/a} | feeds=${FEEDS:-n/a} | deletions=${DELETIONS:-n/a} | cleanup=${CLEANUP:-n/a} | result=${RESULT:-not completed}"
+          summary_line="run_id=${RUN_ID:-unknown} | utc=${FINISHED_AT:-n/a} | health=${HEALTH_STATUS:-not run} (http=${HEALTH_LAST_HTTP:-n/a}, attempts=${HEALTH_ATTEMPTS:-0}) | worker_http=${WORKER_HTTP_STATUS:-not run} | duration=${duration_seconds} | processed=${PROCESSED_TASKS:-n/a} | outcomes=${OUTCOME_TOTAL:-n/a} (succeeded=${OUTCOME_SUCCEEDED:-n/a}, failed=${OUTCOME_FAILED:-n/a}, needs_manual=${OUTCOME_MANUAL:-n/a}) | campaigns=${CAMPAIGNS_TOTAL:-n/a} (published=${CAMPAIGNS_PUBLISHED:-n/a}, errors=${CAMPAIGNS_ERRORS:-n/a}) | feeds=${FEEDS_TOTAL:-n/a} (published=${FEEDS_PUBLISHED:-n/a}, errors=${FEEDS_ERRORS:-n/a}) | deletions=${DELETIONS_TOTAL:-n/a} (done=${DELETIONS_DONE:-n/a}, pending=${DELETIONS_PENDING:-n/a}) | cleanup=${CLEANUP:-n/a} | result=${RESULT:-not completed}"
 
           echo "$summary_line"
 
