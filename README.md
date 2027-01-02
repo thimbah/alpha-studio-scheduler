@@ -157,6 +157,10 @@ Run the contract fixtures locally (no network, no secrets):
 python3 contract/run_fixtures.py
 ```
 
+The same command also audits the workflow: every `steps.worker.outputs.*`
+binding must match a key the parser (or the worker step's shell) actually
+emits, so summary fields can never silently decay to `n/a`.
+
 ---
 
 ## Manual testing
@@ -221,7 +225,8 @@ next successful tick recovers it.
 - `permissions: contents: read` — no write access.
 - Triggers are limited to `schedule` and `workflow_dispatch`. No `pull_request`,
   `pull_request_target`, `issue_comment`, or other untrusted events.
-- No third-party Actions dependencies; only preinstalled runner tools
+- A single pinned third-party action (`actions/checkout@v7`) checks out the
+  contract parser; all logic runs on preinstalled runner tools
   (`bash`, `curl`, `jq`, `python3`).
 - No shell tracing, no header dumps, no raw responses, no secret output.
 - Concurrency group `alpha-studio-worker-production` with
@@ -261,8 +266,9 @@ enable branch protection on the default branch.
 ```
 .github/workflows/alpha-studio-worker.yml   # the scheduler
 contract/parse_worker_response.py            # response-contract parser (single source)
-contract/run_fixtures.py                     # fixture tests for the parser
+contract/run_fixtures.py                     # fixture tests + workflow output audit
 contract/fixtures/*.json                     # response fixtures (success/no-work/failures/invalid)
+docs/external-trigger.md                     # optional: strict-cadence external dispatcher guide
 README.md                                    # this file
 .gitignore                                   # local ignore rules
 ```
