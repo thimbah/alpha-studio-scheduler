@@ -12,8 +12,13 @@ Expected classification per fixture:
 Also asserts that no server-provided text (the SECRET_SENTINEL strings
 embedded in fixtures) ever reaches stdout/stderr — the parser output is
 safe to print in a public repository workflow log.
+
+Also audits the workflow itself: every `steps.worker.outputs.*` binding
+must match a key the contract parser (or the worker step's own shell)
+actually emits, so summary fields can never silently decay to `n/a`.
 """
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +26,30 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PARSER = HERE / "parse_worker_response.py"
 FIXTURES = HERE / "fixtures"
+WORKFLOW = HERE.parent / ".github" / "workflows" / "alpha-studio-worker.yml"
 SENTINEL = "SECRET_SENTINEL_DO_NOT_PRINT"
+
+# Keys emitted by the worker step's own shell, not by the contract parser.
+SHELL_EMITTED_OUTPUTS = {"target_host", "worker_http_status", "started_at", "finished_at"}
+
+
+def parser_output_keys():
+    import parse_worker_response as parser
+
+    return set(parser.ZERO_COUNTS) | {"contract_result", "result", "cleanup_state"}
+
+
+def stale_workflow_outputs(path=WORKFLOW):
+    """Return `steps.worker.outputs.<key>` references that the contract
+    parser never emits (shell-emitted keys are allowed). Guards against
+    summary/env bindings drifting from the parser's real output keys,
+    which silently renders fields as `n/a` in the run summary."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ["<workflow file missing>"]
+    referenced = set(re.findall(r"steps\.worker\.outputs\.([A-Za-z_]+)", text))
+    return sorted(referenced - parser_output_keys() - SHELL_EMITTED_OUTPUTS)
 
 EXPECTED = {
     "success.json": ("success", 0),
@@ -105,6 +133,17 @@ def main():
             failures.append(f"{name}: " + "; ".join(problems))
         else:
             print(f"PASS {name} -> {expected_result} (exit {expected_exit})")
+
+    stale = stale_workflow_outputs()
+    if stale:
+        failures.append(
+            "workflow binds steps.worker.outputs to unknown keys: " + ", ".join(stale)
+        )
+    else:
+        print(
+            "PASS workflow outputs -> every steps.worker.outputs.* binding "
+            "matches parser/shell keys"
+        )
 
     if failures:
         print("\nFAILURES:")
