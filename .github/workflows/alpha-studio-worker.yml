@@ -290,7 +290,7 @@ jobs:
           WORKER_HTTP_STATUS: ${{ steps.worker.outputs.worker_http_status }}
           STARTED_AT: ${{ steps.worker.outputs.started_at }}
           FINISHED_AT: ${{ steps.worker.outputs.finished_at }}
-          PROCESSED_TASKS: ${{ steps.worker.outputs.processed_tasks }}
+          PROCESSED_TASKS: ${{ steps.worker.outputs.processed }}
           OUTCOME_TOTAL: ${{ steps.worker.outputs.outcome_total }}
           OUTCOME_SUCCEEDED: ${{ steps.worker.outputs.outcome_succeeded }}
           OUTCOME_FAILED: ${{ steps.worker.outputs.outcome_failed }}
@@ -304,7 +304,6 @@ jobs:
           DELETIONS_TOTAL: ${{ steps.worker.outputs.deletions_total }}
           DELETIONS_DONE: ${{ steps.worker.outputs.deletions_done }}
           DELETIONS_PENDING: ${{ steps.worker.outputs.deletions_pending }}
-          CLEANUP: ${{ steps.worker.outputs.cleanup }}
           RESULT: ${{ steps.worker.outputs.result }}
           TARGET_HOST: ${{ steps.worker.outputs.target_host }}
           OUTCOME_CANCELED: ${{ steps.worker.outputs.outcome_canceled }}
@@ -325,7 +324,7 @@ jobs:
             fi
           fi
 
-          summary_line="run_id=${RUN_ID:-unknown} | utc=${FINISHED_AT:-n/a} | target_host=${TARGET_HOST:-n/a} | health=${HEALTH_STATUS:-not run} (http=${HEALTH_LAST_HTTP:-n/a}, attempts=${HEALTH_ATTEMPTS:-0}) | worker_http=${WORKER_HTTP_STATUS:-not run} | duration=${duration_seconds} | contract=${CONTRACT_RESULT:-not validated} | processed=${PROCESSED_TASKS:-n/a} | outcomes=${OUTCOME_TOTAL:-n/a} (succeeded=${OUTCOME_SUCCEEDED:-n/a}, failed=${OUTCOME_FAILED:-n/a}, canceled=${OUTCOME_CANCELED:-n/a}, needs_manual=${OUTCOME_MANUAL:-n/a}, queued=${OUTCOME_QUEUED:-n/a}, processing=${OUTCOME_PROCESSING:-n/a}) | campaigns=${CAMPAIGNS_TOTAL:-n/a} (published=${CAMPAIGNS_PUBLISHED:-n/a}, errors=${CAMPAIGNS_ERRORS:-n/a}) | feeds=${FEEDS_TOTAL:-n/a} (published=${FEEDS_PUBLISHED:-n/a}, errors=${FEEDS_ERRORS:-n/a}) | deletions=${DELETIONS_TOTAL:-n/a} (done=${DELETIONS_DONE:-n/a}, pending=${DELETIONS_PENDING:-n/a}) | cleanup=${CLEANUP:-n/a} (state=${CLEANUP_STATE:-n/a}, rate_limits_deleted=${CLEANUP_DELETED:-n/a}) | result=${RESULT:-not completed}"
+          summary_line="run_id=${RUN_ID:-unknown} | utc=${FINISHED_AT:-n/a} | target_host=${TARGET_HOST:-n/a} | health=${HEALTH_STATUS:-not run} (http=${HEALTH_LAST_HTTP:-n/a}, attempts=${HEALTH_ATTEMPTS:-0}) | worker_http=${WORKER_HTTP_STATUS:-not run} | duration=${duration_seconds} | contract=${CONTRACT_RESULT:-not validated} | processed=${PROCESSED_TASKS:-n/a} | outcomes=${OUTCOME_TOTAL:-n/a} (succeeded=${OUTCOME_SUCCEEDED:-n/a}, failed=${OUTCOME_FAILED:-n/a}, canceled=${OUTCOME_CANCELED:-n/a}, needs_manual=${OUTCOME_MANUAL:-n/a}, queued=${OUTCOME_QUEUED:-n/a}, processing=${OUTCOME_PROCESSING:-n/a}) | campaigns=${CAMPAIGNS_TOTAL:-n/a} (published=${CAMPAIGNS_PUBLISHED:-n/a}, errors=${CAMPAIGNS_ERRORS:-n/a}) | feeds=${FEEDS_TOTAL:-n/a} (published=${FEEDS_PUBLISHED:-n/a}, errors=${FEEDS_ERRORS:-n/a}) | deletions=${DELETIONS_TOTAL:-n/a} (done=${DELETIONS_DONE:-n/a}, pending=${DELETIONS_PENDING:-n/a}) | cleanup=${CLEANUP_STATE:-n/a} (rate_limits_deleted=${CLEANUP_DELETED:-n/a}) | result=${RESULT:-not completed}"
 
           echo "$summary_line"
 
