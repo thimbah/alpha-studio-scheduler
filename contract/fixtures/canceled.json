@@ -1,0 +1,1 @@
+{"ok": true, "data": {"processed": 1, "outcomes": [{"jobId": 301, "status": "canceled", "message": "cancelled by user"}], "cleanup": null, "deletions": [], "feeds": [], "campaigns": []}}

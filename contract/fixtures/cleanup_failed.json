@@ -1,0 +1,1 @@
+{"ok": true, "data": {"processed": 1, "outcomes": [{"jobId": 501, "status": "succeeded", "message": "ok"}], "cleanup": {"ran": false, "sessions": 0, "loginAttempts": 0, "verifications": 0, "resetRequests": 0, "rateLimits": {"deleted": 0}, "error": "cleanup_failed"}, "deletions": [], "feeds": [], "campaigns": []}}

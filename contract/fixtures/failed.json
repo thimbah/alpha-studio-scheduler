@@ -1,0 +1,1 @@
+{"ok": true, "data": {"processed": 2, "outcomes": [{"jobId": 201, "status": "succeeded", "message": "ok"}, {"jobId": 202, "status": "failed", "message": "SECRET_SENTINEL_DO_NOT_PRINT platform refused"}], "cleanup": null, "deletions": [], "feeds": [], "campaigns": []}}
