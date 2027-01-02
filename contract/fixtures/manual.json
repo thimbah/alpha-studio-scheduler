@@ -1,0 +1,1 @@
+{"ok": true, "data": {"processed": 1, "outcomes": [{"jobId": 401, "status": "needs_manual", "message": "needs manual review SECRET_SENTINEL_DO_NOT_PRINT"}], "cleanup": null, "deletions": [], "feeds": [], "campaigns": []}}

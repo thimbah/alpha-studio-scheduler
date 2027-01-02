@@ -61,7 +61,7 @@ Turso queue → existing Alpha Studio job processors
 Service:
 
 ```
-https://your-alpha-studio-service.onrender.com
+https://flowcasthub.com
 ```
 
 The workflow enforces:
@@ -70,13 +70,20 @@ The workflow enforces:
 - no credentials, path, query string, or fragment;
 - the hostname must be in the trusted allowlist.
 
-The default allowlist is `onrender.com` (any `*.onrender.com` host). For a custom
-domain, set the optional variable `ALPHA_STUDIO_ALLOWED_HOSTNAMES` to the exact
-host, or a comma-separated list, for example:
+Hostname matching is **exact only** — there is no subdomain or wildcard trust,
+so the worker secret can never be sent to an unrelated host that merely shares
+a domain suffix. The default allowlist (when the variable is unset) contains
+only the canonical production host `flowcasthub.com`. Set
+`ALPHA_STUDIO_ALLOWED_HOSTNAMES` to the exact production hostname (or a
+comma-separated list of exact hostnames) whenever the canonical domain is not
+the target — for example when falling back to the deployed Render hostname:
 
 ```
-ALPHA_STUDIO_ALLOWED_HOSTNAMES=alpha-studio.example.com
+ALPHA_STUDIO_ALLOWED_HOSTNAMES=flowcasthub.com,alpha-studio.onrender.com
 ```
+
+The base URL hostname must be in this allowlist, and URL validation runs before
+any request is sent.
 
 ### Repository secret
 
@@ -105,6 +112,53 @@ authentication.
 
 ---
 
+## Worker response contract
+
+The application worker (`POST /api/worker/tick`) is the source of truth. Its
+`200` response looks like:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "processed": 2,
+    "outcomes": [{"jobId": 101, "status": "succeeded", "message": "..."}],
+    "cleanup": {"ran": true, "rateLimits": {"deleted": 3}},
+    "campaigns": [{"published": true, "error": null}],
+    "feeds": [{"published": true, "error": null}],
+    "deletions": [{"deleted": true}]
+  }
+}
+```
+
+`contract/parse_worker_response.py` (run by the workflow, tested by
+`contract/run_fixtures.py`) validates that exact shape — including
+`processed == len(outcomes)`, a `jobId` on every outcome, and only the
+statuses the application emits (`succeeded`, `failed`, `needs_manual`,
+`queued`, `processing`; `canceled` is also treated defensively as a failure).
+
+Classification policy:
+
+| Classification | Workflow result | Meaning |
+|---|---|---|
+| `success` | pass | Valid response; work completed or still in-flight (`queued`/`processing` reported separately). |
+| `no_work` | pass | Valid response; nothing was due. |
+| `tasks_need_attention` | **fail** | HTTP 200, but at least one operation failed / was canceled / needs manual review, a campaign or feed errored, or cleanup failed. |
+| `contract_invalid` | **fail** | Malformed body, unknown outcome status, missing fields, or `processed` mismatch. Results cannot be trusted. |
+
+The workflow never treats HTTP 200 alone as success, never prints
+server-provided text (public repository), and never retries the worker POST:
+the next scheduled tick recovers due work through the application's existing
+leases/idempotency.
+
+Run the contract fixtures locally (no network, no secrets):
+
+```
+python3 contract/run_fixtures.py
+```
+
+---
+
 ## Manual testing
 
 ### Run it by hand
@@ -130,6 +184,8 @@ task count, and reported failures. The same line is added to the run summary.
 | `Worker returned HTTP 401` | `ALPHA_STUDIO_WORKER_SECRET` does not match Render's `WORKER_SECRET`. |
 | `Worker returned HTTP 503` / `5xx` | Application or dependency outage. |
 | `Worker response did not report ok=true` | Unexpected response shape. |
+| `Worker response failed contract validation` | Response shape/statuses do not match the contract in `contract/` (see classification above). |
+| `individual operations need attention` | Worker ran, but some operations failed / need manual review / cleanup failed (see summary counts). |
 | `Worker POST outcome is uncertain` | Timeout/connection failure. Not retried; the next scheduled run recovers due work. |
 
 ### Rotate `WORKER_SECRET`
@@ -193,6 +249,9 @@ enable branch protection on the default branch.
 
 ```
 .github/workflows/alpha-studio-worker.yml   # the scheduler
+contract/parse_worker_response.py            # response-contract parser (single source)
+contract/run_fixtures.py                     # fixture tests for the parser
+contract/fixtures/*.json                     # response fixtures (success/no-work/failures/invalid)
 README.md                                    # this file
 .gitignore                                   # local ignore rules
 ```
