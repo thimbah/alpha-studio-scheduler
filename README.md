@@ -203,6 +203,17 @@ long inactivity. If the schedule stops:
 GitHub → **Actions** → **Alpha Studio Worker Scheduler** → **⋯** → **Enable
 workflow**.
 
+### Schedule reliability
+
+GitHub runs `schedule` events on a best-effort basis and throttles ticks that
+land on the busy round-minute slots (`:00`, `:05`, …). Instead of a single
+`*/5` line, this workflow declares three independent 15-minute lines staggered
+by 5 minutes (`3-59/15`, `8-59/15`, `13-59/15`), which union to the same steady
+every-five-minutes cadence (`3, 8, 13, 18, …`) while staying in low-traffic
+minute slots and adding triple redundancy against dropped events. Missed or
+delayed ticks never lose work: the worker is due-based and idempotent, so the
+next successful tick recovers it.
+
 ---
 
 ## Security

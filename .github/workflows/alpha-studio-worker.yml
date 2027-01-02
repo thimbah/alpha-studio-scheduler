@@ -4,8 +4,16 @@ name: Alpha Studio Worker Scheduler
 # Only non-interactive, trusted events are allowed.
 on:
   schedule:
-    # Every five minutes (UTC), from the repository's default branch.
-    - cron: "*/5 * * * *"
+    # GitHub executes schedule events on a best-effort basis and heavily
+    # throttles (or drops) ticks on the busy round-minute slots (:00, :05…).
+    # Three independent 15-minute lines, staggered by 5 minutes, union to a
+    # steady every-five-minutes cadence (3, 8, 13, 18, …) — all in low-traffic
+    # minute slots, with triple redundancy if one line's events are delayed or
+    # dropped. The worker is due-based and idempotent, so jitter or an
+    # occasional missed tick only delays work; nothing is lost.
+    - cron: "3-59/15 * * * *"
+    - cron: "8-59/15 * * * *"
+    - cron: "13-59/15 * * * *"
   workflow_dispatch:
 
 # Minimum necessary token permissions.
